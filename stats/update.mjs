@@ -24,7 +24,7 @@ const FINISHED_AFTER_MS = 30 * 60 * 1000;
 // Games from the last few days are downloaded again on every run, to pick up corrections
 // scorekeepers make after the game (a changed assist, a fixed goalie...).
 const RECHECK_DAYS = 3;
-const DATA_VERSION = 3; // bump when the saved fields change, to re-download everything once
+const DATA_VERSION = 4; // bump when the saved fields change, to re-download everything once
 
 // Penalty minutes charged to the player, matching Spordle's own PIM totals.
 const PENALTY_MINUTES = { 'Minor': 2, 'Double Minor': 4, 'Major': 5, 'Misconduct': 10, 'Game Misconduct': 10,
@@ -35,7 +35,7 @@ const PENALTY_MINUTES = { 'Minor': 2, 'Double Minor': 4, 'Major': 5, 'Misconduct
 //        Away Team, Away Score, Away Starting Goalie, Notes]
 // goal: [Game ID, Date, Division, Schedule, Stage, Team, Goal Scorer, Primary Assist,
 //        Secondary Assist, Period, Time, Type]
-// penalty: [Game ID, Date, Division, Schedule, Stage, Team, Player, Infraction, Penalty, Minutes]
+// penalty: [Game ID, Date, Division, Schedule, Stage, Team, Player, Infraction, Penalty, Minutes, Period, Time]
 // lineups: { "<Game ID>": [[Team, Player, Position], ...] } – everyone who dressed
 // teams: names of the league's own teams (stats are only kept for these)
 //
@@ -125,7 +125,8 @@ function buildGame(g, box, lineups) {
     if (minutes === undefined) { minutes = 0; notes.push(`Unknown penalty type "${kind}" counted as 0 minutes`); }
     return [g.id, g.date, g._division, g._schedule, g._stage, teamName(x.teamId),
       person(x.participant && x.participant.fullName), x.infraction || '',
-      kind + (x.isBenchPenalty ? ' (bench, served)' : ''), minutes];
+      kind + (x.isBenchPenalty ? ' (bench, served)' : ''), minutes,
+      x.gameTime ? String(x.gameTime.period) : '', x.gameTime ? clock(x.gameTime) : ''];
   });
 
   const lineupRows = [];
@@ -271,7 +272,10 @@ function gameRevisions(lg) {
 // Rows are per stage so the app can filter by stage and add them up:
 //   players: [Player, Team, Division, Stage, GP, G, A, PTS, PIM]
 //   goalies: [Goalie, Team, Division, Stage, GP, W, L, T, GA, SO]   (GAA = GA / GP, worked out in the app)
-const STATS_VERSION = 2;
+const STATS_VERSION = 3;
+//   players (v3): [Player, Team, Division, Stage, GP, G, A, PTS, PIM, PPG, PPA, SHG, SHA]
+//   teams:        [Team, Division, Stage, GP, PPG, PPO, PPGA, TSH]
+//     PPO = power-play opportunities, TSH = times shorthanded, PPGA = power-play goals against.
 const key = s => String(s || '').toLowerCase().replace(/[^a-z]/g, '');
 
 // Empty-net goals scored against each team, by game: "<game>|<scoring team>" -> count.
@@ -309,7 +313,7 @@ function playerStats(lg, members) {
   const by = {};
   const get = (name, team, div, stage) => {
     const k = key(name) + '|' + team + '|' + stage;
-    return by[k] || (by[k] = { row: [name, team, div, stage, 0, 0, 0, 0, 0], skated: false });
+    return by[k] || (by[k] = { row: [name, team, div, stage, 0, 0, 0, 0, 0, 0, 0, 0, 0], skated: false });
   };
   // A game where someone is listed as a goalie (starter or backup) is a goalie game:
   // it doesn't count toward their player stats. Goalie stats come from starts only.
@@ -330,15 +334,63 @@ function playerStats(lg, members) {
   const credit = (r, name) => name && !inNet.has(r[0] + '|' + key(name) + '|' + r[5]);
   for (const r of lg.goals) {
     if (String(r[11]).includes('Own goal')) continue;
-    if (credit(r, r[6])) get(r[6], r[5], r[2], r[4]).row[5]++;
-    if (credit(r, r[7])) get(r[7], r[5], r[2], r[4]).row[6]++;
-    if (credit(r, r[8])) get(r[8], r[5], r[2], r[4]).row[6]++;
+    const pp = /\bPP\b/.test(String(r[11])), sh = /\bSH\b/.test(String(r[11]));
+    if (credit(r, r[6])) { const s = get(r[6], r[5], r[2], r[4]).row; s[5]++; if (pp) s[9]++; if (sh) s[11]++; }
+    for (const a of [r[7], r[8]]) if (credit(r, a)) { const s = get(a, r[5], r[2], r[4]).row; s[6]++; if (pp) s[10]++; if (sh) s[12]++; }
   }
   for (const r of lg.penalties) if (credit(r, r[6])) get(r[6], r[5], r[2], r[4]).row[8] += Number(r[9]) || 0;
   // A penalty alone only counts for someone who dressed as a skater (not a coach's bench penalty).
   return Object.values(by)
     .filter(s => members.has(s.row[1]) && (s.skated || s.row[5] || s.row[6] || (s.row[8] && dressed.has(key(s.row[0]) + '|' + s.row[1]))))
     .map(s => { s.row[7] = s.row[5] + s.row[6]; return s.row; });
+}
+
+/**
+ * Power play / penalty kill by team. A power-play opportunity is a minor, double minor,
+ * major or match penalty (including bench minors) that isn't cancelled out by a
+ * penalty to the other team at the same moment (coincidental penalties).
+ * Misconducts and penalty shots don't give a power play.
+ */
+const PP_PENALTIES = ['Minor', 'Double Minor', 'Major', 'Match'];
+function powerPlayChances(penalties, games) {
+  const teamsOf = {};
+  games.forEach(g => teamsOf[g[0]] = [g[5], g[8]]);
+  const at = {}; // "<game>|<period>|<time>" -> { team: count }
+  for (const r of penalties) {
+    const kind = String(r[8]).replace(/\s*\(bench.*$/, '');
+    if (!PP_PENALTIES.includes(kind) || !teamsOf[r[0]]) continue;
+    const k = r[0] + '|' + r[10] + '|' + r[11];
+    const t = at[k] || (at[k] = { game: r[0], n: {} });
+    t.n[r[5]] = (t.n[r[5]] || 0) + 1;
+  }
+  const chances = {}; // "<game>|<team on the power play>" -> count
+  for (const k in at) {
+    const { game, n } = at[k];
+    const [home, away] = teamsOf[game];
+    const net = (n[home] || 0) - (n[away] || 0); // >0: away team on the power play
+    const team = net > 0 ? away : home;
+    if (net) chances[game + '|' + team] = (chances[game + '|' + team] || 0) + Math.abs(net);
+  }
+  return chances;
+}
+
+function teamStats(lg, members) {
+  const chances = powerPlayChances(lg.penalties || [], lg.games);
+  const ppGoals = {};
+  for (const r of lg.goals) if (/\bPP\b/.test(String(r[11]))) ppGoals[r[0] + '|' + r[5]] = (ppGoals[r[0] + '|' + r[5]] || 0) + 1;
+  const by = {};
+  const add = (g, team, opp) => {
+    if (!members.has(team)) return;
+    const k = team + '|' + g[4];
+    const s = by[k] || (by[k] = [team, g[2], g[4], 0, 0, 0, 0, 0]);
+    s[3]++;
+    s[4] += ppGoals[g[0] + '|' + team] || 0;
+    s[5] += chances[g[0] + '|' + team] || 0;
+    s[6] += ppGoals[g[0] + '|' + opp] || 0;
+    s[7] += chances[g[0] + '|' + opp] || 0;
+  };
+  for (const g of lg.games) { add(g, g[5], g[8]); add(g, g[8], g[5]); }
+  return Object.values(by);
 }
 
 // ---------- main ----------
@@ -368,7 +420,7 @@ for (const lg of LEAGUES) {
   if (changed || !oldStats || oldStats.version !== STATS_VERSION) {
     const members = new Set(league.teams || []);
     const stats = { version: STATS_VERSION, updated, leagues: {
-      [lg.name]: { players: playerStats(league, members), goalies: goalieStats(league, members) } } };
+      [lg.name]: { players: playerStats(league, members), goalies: goalieStats(league, members), teams: teamStats(league, members) } } };
     fs.writeFileSync(statsFile, JSON.stringify(stats));
     console.log('  saved ' + statsFile);
   }
