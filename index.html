@@ -143,6 +143,7 @@ td.sorted{font-weight:700}
 .stats tr.me td.t{background:var(--accent-soft)}
 .stats th,.stats td{padding:8px 6px}
 .stats td.t,.stats th.t{min-width:130px}
+.stats tr.below td{color:var(--muted)}
 .stats td.t .tm{font-size:12px;color:var(--muted);font-weight:400;margin-top:1px}
 .seg{display:flex;gap:4px;background:var(--surface-2);border-radius:12px;padding:4px;margin-bottom:12px}
 .seg button{flex:1;border:0;background:transparent;padding:8px 6px;border-radius:9px;cursor:pointer;font-weight:600;color:var(--muted)}
@@ -928,11 +929,23 @@ function renderTeamPage() {
 /* ---------- player & goalie stats (stats/stats.json, built by the GitHub workflow) ---------- */
 const LEAGUE_STATS_NAME = { pcaha: 'PCAHA A', pcehl: 'PCEHL', fvw: 'FVW C' };
 const STAT_COLS = {
-  // i = column in stats.json rows: players [name, team, div, GP, G, A, PTS, PIM]; goalies [name, team, div, GP, W, L, T, GA, GAA, SO]
+  // i = column in the added-up rows (see sumStages):
+  //   players [name, team, div, GP, G, A, PTS, PIM, PPG, PPA, SHG, SHA, PPP, SHP]
+  //   goalies [name, team, div, GP, W, L, T, GA, GAA, SO]
+  //   teams   [team, team, div, GP, PPG, PPO, PP%, PPGA, TSH, PK%]
   players: [
     { label: 'Player', i: 0, text: true }, { label: 'Team', i: 1, text: true, team: true },
     { label: 'GP', i: 3 }, { label: 'G', i: 4, title: 'Goals' }, { label: 'A', i: 5, title: 'Assists' },
-    { label: 'PTS', i: 6, title: 'Points' }, { label: 'PIM', i: 7, title: 'Penalties in minutes' }],
+    { label: 'PTS', i: 6, title: 'Points' }, { label: 'PIM', i: 7, title: 'Penalties in minutes' },
+    { label: 'PPG', i: 8, title: 'Power-play goals' }, { label: 'PPA', i: 9, title: 'Power-play assists' },
+    { label: 'PPP', i: 12, title: 'Power-play points' }, { label: 'SHG', i: 10, title: 'Shorthanded goals' },
+    { label: 'SHA', i: 11, title: 'Shorthanded assists' }, { label: 'SHP', i: 13, title: 'Shorthanded points' }],
+  teams: [
+    { label: 'Team', i: 0, text: true, isTeam: true }, { label: 'GP', i: 3 },
+    { label: 'PPG', i: 4, title: 'Power-play goals' }, { label: 'PPO', i: 5, title: 'Power-play opportunities' },
+    { label: 'PP%', i: 6, title: 'Power-play percentage: PPG ÷ PPO', pct: true },
+    { label: 'PPGA', i: 7, title: 'Power-play goals against' }, { label: 'TSH', i: 8, title: 'Times shorthanded' },
+    { label: 'PK%', i: 9, title: 'Penalty-kill percentage: 1 − PPGA ÷ TSH', pct: true }],
   goalies: [
     { label: 'Goalie', i: 0, text: true }, { label: 'Team', i: 1, text: true, team: true },
     { label: 'GP', i: 3 }, { label: 'W', i: 4 }, { label: 'L', i: 5 }, { label: 'T', i: 6 },
@@ -942,11 +955,16 @@ const STAT_COLS = {
 const STAGE_ORDER = ['Regular season', 'Placement', 'Playoffs', 'Exhibition', 'Tournament', 'Other'];
 // stats.json v2 rows carry a stage: players [name, team, div, stage, GP, G, A, PTS, PIM],
 // goalies [name, team, div, stage, GP, W, L, T, GA, SO]. Rows for the selected stages are added up.
+// Team rows [team, div, stage, ...] get the team in both of the first two places so they
+// filter like player rows. Older stats files lack the stage (v1) or the power-play columns (v2).
 function statRows(lg, mode) {
-  const v2 = S.stats.version >= 2;
-  const rows = lg[mode].map(r => v2 ? r : mode === 'players' ? [r[0], r[1], r[2], ''].concat(r.slice(3))
-    : [r[0], r[1], r[2], ''].concat(r.slice(3, 8), [r[9]]));
-  return rows;
+  const v = S.stats.version || 1;
+  if (mode === 'teams') return (lg.teams || []).map(r => [r[0]].concat(r));
+  return (lg[mode] || []).map(r => {
+    if (v < 2) r = mode === 'players' ? [r[0], r[1], r[2], ''].concat(r.slice(3)) : [r[0], r[1], r[2], ''].concat(r.slice(3, 8), [r[9]]);
+    if (mode === 'players' && r.length < 13) r = r.concat([0, 0, 0, 0]);
+    return r;
+  });
 }
 function stagesIn(lg) {
   const seen = new Set();
@@ -961,7 +979,10 @@ function sumStages(rows, mode) {
     if (!s) { by.set(k, r.slice(0, 3).concat(r.slice(4))); continue; }
     for (let i = 4; i < r.length; i++) s[i - 1] += r[i];
   }
-  return [...by.values()].map(s => mode === 'players' ? s // [name, team, div, GP, G, A, PTS, PIM]
+  const pct = (a, b) => b ? Math.round(a / b * 1000) / 10 : null;
+  return [...by.values()].map(s =>
+    mode === 'players' ? s.concat([s[8] + s[9], s[10] + s[11]]) // + PPP, SHP
+    : mode === 'teams' ? s.slice(0, 6).concat([pct(s[4], s[5]), s[6], s[7], s[7] ? Math.round((1 - s[6] / s[7]) * 1000) / 10 : null])
     : s.slice(0, 8).concat([s[3] ? Math.round(s[7] / s[3] * 100) / 100 : 0, s[8]])); // [..., GA, GAA, SO]
 }
 function stageChips(lg) {
@@ -978,8 +999,8 @@ function stageChips(lg) {
     } }, x)));
 }
 
-const DEFAULT_SORT = { players: { i: 6, dir: -1 }, goalies: { i: 4, dir: -1 } };
-const TIEBREAK = { players: [6, 4, 3], goalies: [4, 8, 3] };
+const DEFAULT_SORT = { players: { i: 6, dir: -1 }, goalies: { i: 4, dir: -1 }, teams: { i: 6, dir: -1 } };
+const TIEBREAK = { players: [6, 4, 3], goalies: [4, 8, 3], teams: [6, 9, 3] };
 
 // Each league's stats are in their own file (stats/stats-<key>.json), loaded when needed.
 async function loadStats() {
@@ -1004,7 +1025,7 @@ async function loadStats() {
 
 function renderStatsTab() {
   const division = (S.categories.find(c => c.id === S.categoryId) || {}).name || '';
-  const seg = el('div', { class: 'seg' }, ...[['players', 'Players'], ['goalies', 'Goalies']].map(([k, label]) =>
+  const seg = el('div', { class: 'seg' }, ...[['players', 'Players'], ['goalies', 'Goalies'], ['teams', 'Teams']].map(([k, label]) =>
     el('button', { 'aria-pressed': String(S.statsMode === k), onclick: () => { S.statsMode = k; store.set('statsMode', k); render(); } }, label)));
   const frag = document.createDocumentFragment();
   frag.append(seg, statsBlock(S.statsMode, { division, search: S.q }));
@@ -1028,13 +1049,23 @@ function statsBlock(mode, { division, team, search }) {
     rows = rows.filter(r => names.has(r[1]));
   }
   const q = (search || '').trim().toLowerCase();
+  const beforeSearch = rows; // the GAA minimum uses the whole table, not just search matches
   if (q) rows = rows.filter(r => String(r[0]).toLowerCase().includes(q) || String(r[1]).toLowerCase().includes(q));
   const cols = STAT_COLS[mode].filter(c => !c.team); // team is shown under the name to keep the table narrow
   const sortKey = mode + (team ? ':team' : ''); // the team page keeps its own sort
   const sort = S.sort[sortKey] || DEFAULT_SORT[mode];
-  const cmpVal = (a, b, i, dir) => (typeof a[i] === 'string' ? String(a[i]).localeCompare(String(b[i])) : a[i] - b[i]) * dir;
-  rows = rows.slice().sort((a, b) => cmpVal(a, b, sort.i, sort.dir)
-    || TIEBREAK[mode].reduce((x, i) => x || cmpVal(a, b, i, i === 8 ? 1 : -1), 0) || String(a[0]).localeCompare(String(b[0])));
+  const cmpVal = (a, b, i, dir) => {
+    const x = a[i], y = b[i];
+    if (x == null || y == null) return (x == null) - (y == null); // no value (e.g. no power plays yet): last
+    return (typeof x === 'string' ? String(x).localeCompare(String(y)) : x - y) * dir;
+  };
+  // Ranking goalies by GAA needs a minimum number of games: a third (rounded down) of the
+  // most games played by any goalie in the table. Goalies below it are listed after.
+  const gaaSort = mode === 'goalies' && sort.i === 8;
+  const minGP = gaaSort ? Math.floor(Math.max(0, ...beforeSearch.map(r => r[3])) / 3) : 0;
+  const qualifies = r => !gaaSort || r[3] >= minGP;
+  rows = rows.slice().sort((a, b) => (qualifies(b) - qualifies(a)) || cmpVal(a, b, sort.i, sort.dir)
+    || TIEBREAK[mode].reduce((x, i) => x || cmpVal(a, b, i, mode === 'goalies' && i === 8 ? 1 : -1), 0) || String(a[0]).localeCompare(String(b[0])));
 
   const myTeam = S.teamId ? S.teams.get(Number(S.teamId)) : null;
   const myName = myTeam ? teamName(myTeam) : null;
@@ -1043,10 +1074,12 @@ function statsBlock(mode, { division, team, search }) {
     S.sort[sortKey] = cur.i === c.i ? { i: c.i, dir: -cur.dir } : { i: c.i, dir: c.text || c.asc ? 1 : -1 };
     render();
   };
-  const what = mode === 'players' ? 'players' : 'goalies';
+  const what = mode;
   const note = el('div', { class: 'statnote' }, rows.length
     ? `${rows.length} ${what}${team ? '' : ' · ' + division}${flight ? ` · ${flight.label} (${flight.schedule}) teams` : ''} · ${picked.length === stages.length ? 'all games' : picked.join(', ')} · tap a heading to sort · updated ${shortDate(new Date(S.stats.updated))}, ${timeStr(new Date(S.stats.updated))}`
-    : `No ${what} stats${team ? ' for this team' : ' for ' + division} ${picked.length === stages.length ? 'yet' : 'in these games'}.`);
+    : `No ${what} stats${team ? ' for this team' : ' for ' + division} ${picked.length === stages.length ? 'yet' : 'in these games'}.`,
+    gaaSort && minGP > 1 ? el('div', {}, `Ranked by GAA: goalies with at least ${minGP} GP (a third of the most games played). Others are listed below in grey.`) : '',
+    mode === 'teams' ? el('div', {}, 'Power-play opportunities count minor, double minor, major and match penalties, not cancelled out by a penalty to the other team at the same time.') : '');
   const chips = lg ? stageChips(lg) : '';
   if (!rows.length) { const f = document.createDocumentFragment(); f.append(chips, note); return f; }
 
@@ -1055,11 +1088,14 @@ function statsBlock(mode, { division, team, search }) {
       class: 'sort' + (c.i === 0 ? ' t' : c.team ? ' team' : ''), title: c.title || null,
       'aria-sort': sort.i === c.i ? (sort.dir > 0 ? 'ascending' : 'descending') : null,
       onclick: () => setSort(c) }, c.label)))),
-    el('tbody', {}, ...rows.map((r, k) => el('tr', { class: !team && myName && r[1] === myName ? 'me' : '' },
-      el('td', { class: 'rk' }, String(k + 1)),
+    el('tbody', {}, ...rows.map((r, k) => el('tr', { class: [!team && myName && r[1] === myName ? 'me' : '', qualifies(r) ? '' : 'below'].filter(Boolean).join(' '),
+      title: qualifies(r) ? null : `Fewer than ${minGP} games played: not ranked for GAA` },
+      el('td', { class: 'rk' }, qualifies(r) ? String(k + 1) : '–'),
       ...cols.map(c => {
         const cls = [c.i === 0 ? 't' : c.team ? 'team' : '', sort.i === c.i && !c.text ? 'sorted' : ''].filter(Boolean).join(' ');
         const v = r[c.i];
+        if (c.isTeam) { const t = teamByName(r[0]); return el('td', { class: cls }, t ? teamLink(t, r[0]) : r[0]); }
+        if (c.pct) return el('td', { class: cls || null }, v == null ? '–' : v.toFixed(1) + '%');
         if (c.i === 0 && !team) {
           const t = teamByName(r[1]);
           return el('td', { class: cls }, String(v), el('div', { class: 'tm' }, t ? teamLink(t, r[1]) : r[1]));
